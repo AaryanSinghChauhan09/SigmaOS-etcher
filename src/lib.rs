@@ -1,238 +1,385 @@
-//! etcher — balenaEtcher-style bootable image/ISO writer for SigmaOS
+//! balenaEtcher-style bootable image writer for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Enumerates whole block devices from sysfs, validates image files by magic
+//! sniffing, reports mount state from /proc/mounts, and streams images to a
+//! target device with progress and optional byte-for-byte verify. Writing is
+//! gated behind an explicit confirmation flag — this tool is destructive.
 
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+/// Block size used for device capacity math (Linux logical block size).
+pub const SECTOR_SIZE: u64 = 512;
+/// Copy buffer size for image writes.
+pub const COPY_BUF: usize = 4 * 1024 * 1024;
+
+fn sysfs_root() -> PathBuf {
+    std::env::var("SIGMAOS_SYSFS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/sys"))
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
+fn proc_root() -> PathBuf {
+    std::env::var("SIGMAOS_PROC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/proc"))
+}
 
-/// The lifecycle contract every SigmaOS component fulfils.
+/// A whole block device discovered under `/sys/class/block`.
+#[derive(Debug, Clone)]
+pub struct Device {
+    /// Kernel device name, e.g. `sda`, `nvme0n1`.
+    pub name: String,
+    /// Capacity in bytes.
+    pub size_bytes: u64,
+    /// Human-readable model string (may be empty).
+    pub model: String,
+    /// True for rotational (spinning) media.
+    pub rotational: bool,
+    /// True when the device reports removable media.
+    pub removable: bool,
+    /// True when the kernel reports the device read-only.
+    pub read_only: bool,
+    /// Transport hint: "usb", "nvme", "scsi", "mmc" or "unknown".
+    pub transport: String,
+    /// Partition nodes of this disk that are mounted, if any.
+    pub mounted_parts: Vec<String>,
+}
+
+/// Returns true if `name` looks like a whole disk rather than a partition.
 ///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
-}
-
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+/// Partition naming differs per bus: `sdX1..`, `vdX1..`, `hdX1..`,
+/// `nvmeXnYpN`, `mmcblkXpN`, `xvdXaN`. Whole disks end in a letter or in
+/// `nvmeXnY`/`mmcblkX` shapes with no trailing partition digits.
+fn is_whole_disk(name: &str) -> bool {
+    // Explicit skip-list for virtual/loop devices.
+    for prefix in [
+        "loop", "ram", "zram", "dm-", "sr", "fd", "md", "nbd", "rbd", "zvol",
+    ] {
+        if name.starts_with(prefix) {
+            return false;
         }
-        Ok(())
     }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
+    // sdX / vdX / xvdX / hdX : whole disk ends in a single letter.
+    for prefix in ["sd", "vd", "hd", "xvd"] {
+        if let Some(rest) = name.strip_prefix(prefix) {
+            return rest.len() == 1 && rest.chars().all(|c| c.is_ascii_lowercase());
+        }
     }
+    // nvmeXnY whole disk; nvmeXnYpN is a partition.
+    if let Some(rest) = name.strip_prefix("nvme") {
+        return rest.chars().all(|c| c.is_ascii_digit() || c == 'n')
+            && rest.contains('n')
+            && !rest.contains('p');
+    }
+    // mmcblkX whole disk; mmcblkXpN is a partition.
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
 
-    fn is_ready(&self) -> bool {
-        self.initialised
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parses `/proc/mounts` lines and returns mount sources under `/dev/<dev>`.
+fn mounts_for(dev: &str, proc_root: &Path) -> Vec<String> {
+    let Ok(text) = fs::read_to_string(proc_root.join("mounts")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(src) = fields.next() else { continue };
+        let Some(mount) = fields.next() else { continue };
+        let prefix = format!("/dev/{dev}");
+        // Match the disk itself or any partition of it (sda1, nvme0n1p2).
+        if src == prefix {
+            out.push(format!("{src} on {mount}"));
+            continue;
+        }
+        if let Some(rest) = src.strip_prefix(&prefix) {
+            let is_part = rest
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit() || c == 'p')
+                .unwrap_or(false);
+            if is_part {
+                out.push(format!("{src} on {mount}"));
+            }
+        }
+    }
+    out
+}
+
+/// Guesses transport from the device's sysfs link target.
+fn transport_of(block_dir: &Path) -> String {
+    let Ok(target) = fs::read_link(block_dir.join("device")) else {
+        return "unknown".to_string();
+    };
+    let s = target.to_string_lossy();
+    if s.contains("/usb") {
+        "usb".to_string()
+    } else if s.contains("nvme") {
+        "nvme".to_string()
+    } else if s.contains("mmc") {
+        "mmc".to_string()
+    } else if s.contains("scsi") || s.contains("ata") || s.contains("host") {
+        "scsi".to_string()
+    } else {
+        "unknown".to_string()
     }
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
+/// Enumerates whole block devices under the sysfs root.
+pub fn devices() -> Vec<Device> {
+    let root = sysfs_root();
+    let block = root.join("class/block");
+    let Ok(entries) = fs::read_dir(&block) else {
+        return Vec::new();
+    };
+    let proc = proc_root();
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !is_whole_disk(&name) {
+            continue;
+        }
+        let dir = entry.path();
+        let size_sectors = read_trimmed(&dir.join("size"))
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let model = dir
+            .join("device/model")
+            .exists()
+            .then(|| read_trimmed(&dir.join("device/model")))
+            .flatten()
+            .unwrap_or_default();
+        let rotational = read_trimmed(&dir.join("queue/rotational"))
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let removable = read_trimmed(&dir.join("device/removable"))
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        let read_only = read_trimmed(&dir.join("ro"))
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        out.push(Device {
+            name: name.clone(),
+            size_bytes: size_sectors * SECTOR_SIZE,
+            model,
+            rotational,
+            removable,
+            read_only,
+            transport: transport_of(&dir),
+            mounted_parts: mounts_for(&name, &proc),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Looks up a device by kernel name or `/dev/<name>` path.
+pub fn find_device(name: &str) -> Option<Device> {
+    let key = name.strip_prefix("/dev/").unwrap_or(name);
+    devices().into_iter().find(|d| d.name == key)
+}
+
+/// What kind of image a file appears to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageKind {
+    /// ISO9660 filesystem (CD001 at sector 16 offset 32769).
+    Iso,
+    /// Raw disk image with no strong signature.
+    Raw,
+    /// gzip-compressed stream.
+    Gzip,
+    /// xz-compressed stream.
+    Xz,
+    /// ZIP archive (e.g. some hybrid images).
+    Zip,
+}
+
+impl ImageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ImageKind::Iso => "iso9660",
+            ImageKind::Raw => "raw",
+            ImageKind::Gzip => "gzip",
+            ImageKind::Xz => "xz",
+            ImageKind::Zip => "zip",
+        }
+    }
+}
+
+/// Result of inspecting an image file.
+#[derive(Debug)]
+pub struct ImageInfo {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub kind: ImageKind,
+}
+
+/// Validates that `path` is a regular, non-empty file and sniffs its kind.
+pub fn inspect_image(path: &str) -> io::Result<ImageInfo> {
+    let p = Path::new(path);
+    let meta = fs::metadata(p)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{path} is not a regular file"),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{path} is empty"),
+        ));
+    }
+    let kind = sniff(p, meta.len())?;
+    Ok(ImageInfo {
+        path: p.to_path_buf(),
+        size_bytes: meta.len(),
+        kind,
+    })
+}
+
+fn sniff(path: &Path, size: u64) -> io::Result<ImageKind> {
+    let mut f = File::open(path)?;
+    let mut head = [0u8; 4];
+    f.read_exact(&mut head)?;
+    if head == [0x1f, 0x8b, 0x08, 0x00] || head[..2] == [0x1f, 0x8b] {
+        return Ok(ImageKind::Gzip);
+    }
+    if head == [0xfd, b'7', b'z', b'X'] || head == [0xfd, b'7', b'z', b'z'] {
+        return Ok(ImageKind::Xz);
+    }
+    if head == *b"PK\x03\x04" {
+        return Ok(ImageKind::Zip);
+    }
+    // ISO9660 primary volume descriptor: "CD001" at byte offset 32769.
+    if size > 32774 {
+        f.seek(SeekFrom::Start(32769))?;
+        let mut sig = [0u8; 5];
+        f.read_exact(&mut sig)?;
+        if &sig == b"CD001" {
+            return Ok(ImageKind::Iso);
+        }
+    }
+    Ok(ImageKind::Raw)
+}
+
+/// Safety verdict for writing `image` to `dev`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Safe to proceed.
+    Ok,
+    /// Image is larger than the device.
+    ImageTooLarge,
+    /// Device has mounted partitions.
+    DeviceMounted,
+    /// Device is read-only at the kernel level.
+    DeviceReadOnly,
+    /// Device node cannot be opened for writing.
+    DeviceNotWritable,
+}
+
+/// Checks all preconditions for a write without performing it.
+pub fn check_write(dev: &Device, image: &ImageInfo, device_path: &str) -> Verdict {
+    if dev.read_only {
+        return Verdict::DeviceReadOnly;
+    }
+    if image.size_bytes > dev.size_bytes {
+        return Verdict::ImageTooLarge;
+    }
+    if !dev.mounted_parts.is_empty() {
+        return Verdict::DeviceMounted;
+    }
+    match OpenOptions::new().write(true).open(device_path) {
+        Ok(_) => Verdict::Ok,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Verdict::DeviceNotWritable,
+        Err(_) => Verdict::DeviceNotWritable,
+    }
+}
+
+/// Progress callback for `write_image`: bytes written so far and total.
+pub type ProgressFn<'a> = dyn FnMut(u64, u64) + 'a;
+
+/// Streams `image` onto `device_path`, reporting progress.
 ///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// Does NOT fsync by default; pass `sync: true` to flush to stable storage.
+/// Returns the number of bytes written.
+pub fn write_image(
+    image: &ImageInfo,
+    device_path: &str,
+    sync: bool,
+    mut progress: Option<&mut ProgressFn<'_>>,
+) -> io::Result<u64> {
+    let mut src = File::open(&image.path)?;
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .open(device_path)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot open {device_path} for writing (need root?): {e}"),
+            )
+        })?;
+    let mut buf = vec![0u8; COPY_BUF];
+    let mut written = 0u64;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        dst.write_all(&buf[..n])?;
+        written += n as u64;
+        if let Some(cb) = progress.as_deref_mut() {
+            cb(written, image.size_bytes);
+        }
+    }
+    if sync {
+        dst.sync_all()?;
+    }
+    Ok(written)
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+/// Re-reads `device_path` and byte-compares against `image` for `size` bytes.
+pub fn verify_image(image: &ImageInfo, device_path: &str) -> io::Result<bool> {
+    let mut src = File::open(&image.path)?;
+    let mut dst = File::open(device_path)?;
+    let mut a = vec![0u8; COPY_BUF];
+    let mut b = vec![0u8; COPY_BUF];
+    loop {
+        let na = src.read(&mut a)?;
+        let nb = dst.read(&mut b)?;
+        if na != nb || a[..na] != b[..nb] {
+            return Ok(false);
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+        if na == 0 {
+            return Ok(true);
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
     }
+}
 
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
+/// Human-readable byte count.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i + 1 < UNITS.len() {
+        v /= 1024.0;
+        i += 1;
     }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+    if i == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[i])
     }
 }
 
@@ -240,206 +387,137 @@ impl ComponentRegistry {
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
     #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
+    fn whole_disk_names() {
+        for ok in ["sda", "sdb", "vda", "xvda", "hda", "nvme0n1", "mmcblk0"] {
+            assert!(is_whole_disk(ok), "{ok} should be a disk");
         }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
+        for no in [
+            "sda1",
+            "sda2",
+            "nvme0n1p1",
+            "mmcblk0p1",
+            "loop0",
+            "ram0",
+            "dm-0",
+            "sr0",
+            "nvme0n1p2",
+        ] {
+            assert!(!is_whole_disk(no), "{no} should not be a disk");
         }
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
+    fn mount_prefix_matching() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("mounts"),
+            "/dev/sda1 /boot ext4 rw\n/dev/nvme0n1p2 / ext4 rw\n/dev/sdb /mnt/x vfat rw\n",
+        )
+        .unwrap();
+        // mounts_for reads proc_root.join("mounts"); point it at fixture.
+        let mounts = mounts_for("sda", dir.path());
+        assert_eq!(mounts.len(), 1);
+        assert!(mounts[0].starts_with("/dev/sda1"));
+        assert!(mounts_for("nvme0n1", dir.path()).len() == 1);
+        assert!(mounts_for("sdb", dir.path()).len() == 1);
+        assert!(mounts_for("sdc", dir.path()).is_empty());
+    }
 
-        // Act
-        reg.init_all().unwrap();
+    #[test]
+    fn image_inspect_rejects_empty_and_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.img");
+        fs::write(&empty, b"").unwrap();
+        assert!(inspect_image(empty.to_str().unwrap()).is_err());
+        assert!(inspect_image("/nonexistent/x.img").is_err());
+    }
 
-        // Assert
+    #[test]
+    fn image_kind_sniffing() {
+        let dir = tempfile::tempdir().unwrap();
+        // ISO: "CD001" at offset 32769.
+        let iso = dir.path().join("os.iso");
+        let mut data = vec![0u8; 40000];
+        data[32769..32774].copy_from_slice(b"CD001");
+        fs::write(&iso, &data).unwrap();
         assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
+            inspect_image(iso.to_str().unwrap()).unwrap().kind,
+            ImageKind::Iso
+        );
+        // gzip
+        let gz = dir.path().join("a.gz");
+        fs::write(&gz, [0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        assert_eq!(
+            inspect_image(gz.to_str().unwrap()).unwrap().kind,
+            ImageKind::Gzip
+        );
+        // raw
+        let raw = dir.path().join("r.img");
+        fs::write(&raw, vec![0u8; 1024]).unwrap();
+        assert_eq!(
+            inspect_image(raw.to_str().unwrap()).unwrap().kind,
+            ImageKind::Raw
         );
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
+    fn write_and_verify_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("img.bin");
+        let payload: Vec<u8> = (0..COPY_BUF + 123).map(|i| (i % 251) as u8).collect();
+        fs::write(&img_path, &payload).unwrap();
+        let dev_path = dir.path().join("fakeblock");
+        fs::write(&dev_path, vec![0u8; payload.len()]).unwrap();
+        let info = inspect_image(img_path.to_str().unwrap()).unwrap();
+        let mut seen = (0u64, 0u64);
+        let n = write_image(
+            &info,
+            dev_path.to_str().unwrap(),
+            true,
+            Some(&mut |w, t| {
+                seen = (w, t);
+            }),
+        )
+        .unwrap();
+        assert_eq!(n as usize, payload.len());
+        assert_eq!(seen, (payload.len() as u64, payload.len() as u64));
+        assert!(verify_image(&info, dev_path.to_str().unwrap()).unwrap());
+        // Corrupt one byte → verify must fail.
+        let mut f = OpenOptions::new().write(true).open(&dev_path).unwrap();
+        f.seek(SeekFrom::Start(10)).unwrap();
+        f.write_all(&[0xAA]).unwrap();
+        drop(f);
+        assert!(!verify_image(&info, dev_path.to_str().unwrap()).unwrap());
     }
 
     #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn check_write_verdicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("i.img");
+        fs::write(&img_path, vec![7u8; 100]).unwrap();
+        let info = inspect_image(img_path.to_str().unwrap()).unwrap();
+        let mut dev = Device {
+            name: "sdz".into(),
+            size_bytes: 1000,
+            model: String::new(),
+            rotational: false,
+            removable: true,
+            read_only: false,
+            transport: "usb".into(),
+            mounted_parts: vec![],
+        };
+        let devfile = dir.path().join("sdz");
+        fs::write(&devfile, vec![0u8; 1000]).unwrap();
+        let dp = devfile.to_str().unwrap();
+        assert_eq!(check_write(&dev, &info, dp), Verdict::Ok);
+        dev.size_bytes = 50;
+        assert_eq!(check_write(&dev, &info, dp), Verdict::ImageTooLarge);
+        dev.size_bytes = 1000;
+        dev.read_only = true;
+        assert_eq!(check_write(&dev, &info, dp), Verdict::DeviceReadOnly);
+        dev.read_only = false;
+        dev.mounted_parts = vec!["/dev/sdz1 on /mnt".into()];
+        assert_eq!(check_write(&dev, &info, dp), Verdict::DeviceMounted);
     }
 }

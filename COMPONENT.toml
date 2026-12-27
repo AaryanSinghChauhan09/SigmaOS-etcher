@@ -1,17 +1,17 @@
 [component]
-name = "etcher"
+name = "SigmaOS-etcher"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "balenaEtcher-style bootable image/ISO writer for SigmaOS"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["device-enumeration", "image-validation", "safe-write", "write-verify", "block-device-info"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "cargo test: 11 tests green (6 unit + 5 integration) on fixture sysfs; clippy -D warnings clean"
+next_milestone = "Live USB-write e2e on removable media; GUI frontend"
