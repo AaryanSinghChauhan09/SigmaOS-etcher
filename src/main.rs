@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! sigmaos-etcher — balenaEtcher-style bootable image writer CLI.
 //!
 //! Commands:

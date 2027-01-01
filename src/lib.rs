@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! balenaEtcher-style bootable image writer for SigmaOS.
 //!
 //! Enumerates whole block devices from sysfs, validates image files by magic
