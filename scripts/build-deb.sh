@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: balenaEtcher-style bootable image/ISO writer for SigmaOS
- balenaEtcher-style bootable image/ISO writer for SigmaOS
+ SigmaOS component: balenaEtcher-style bootable image/ISO writer for SigmaOS
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
