@@ -1,6 +1,7 @@
 ## SigmaOS-etcher
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-etcher — Development Plan
 - [etcher_Wiki](etcher_Wiki.md) — SigmaOS-etcher Component Wiki
 
 ## Fleet
